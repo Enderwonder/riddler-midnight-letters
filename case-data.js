@@ -87,6 +87,14 @@ function normalizeName(name) {
   return value;
 }
 
+function validPlaceId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9_-]{1,384}$/.test(id);
+}
+
+function placeAnswer(place) {
+  return [place.city, place.district, place.name].map((part) => part.trim().toUpperCase()).join(" · ");
+}
+
 function normalizeCase(value) {
   if (typeof value?.title !== "string" || typeof value.briefing !== "string" || !value.place) return null;
   const { place } = value;
@@ -94,7 +102,7 @@ function normalizeCase(value) {
   const briefing = value.briefing.trim();
   const name = normalizeName(place.name);
   if (!title || title.length > 24 || !briefing || briefing.length > 140 || !name) return null;
-  if (typeof place.id !== "string" || !/^[A-Za-z0-9_-]{1,384}$/.test(place.id) || !["catalog", "google"].includes(place.source)) return null;
+  if (!validPlaceId(place.id) || !["catalog", "google"].includes(place.source)) return null;
   if (![place.city, place.district].every((part) => typeof part === "string" && part.length > 0 && part.length <= 60)) return null;
   return { title, briefing, place: { ...place, name } };
 }
@@ -230,4 +238,4 @@ function buildBoard(place, scheme, fullAddress = false) {
   });
 }
 
-if (typeof module !== "undefined") module.exports = { normalizeCase, normalizeName, localCases, locationTypes, pick };
+if (typeof module !== "undefined") module.exports = { normalizeCase, normalizeName, validPlaceId, placeAnswer, localCases, locationTypes, pick };

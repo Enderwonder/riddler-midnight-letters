@@ -3,7 +3,7 @@
 const { createServer } = require("node:http");
 const { readFile } = require("node:fs/promises");
 const { join } = require("node:path");
-const { normalizeCase, localCases, locationTypes, pick } = require("./case-data.js");
+const { normalizeCase, validPlaceId, localCases, locationTypes, pick } = require("./case-data.js");
 const { searchPlace, lookupPlace } = require("./places.js");
 const taiwanAreas = require("./taiwan-areas.js");
 
@@ -190,6 +190,35 @@ async function requestPlace(request, response, id) {
   }
 }
 
+async function requestNextLetter(request, response, params) {
+  if (!allowedRequest(request)) {
+    sendJson(response, 403, { message: "請從遊戲頁面等待新信。" });
+    return;
+  }
+  const filters = readFilters(params);
+  const current = params.get("current");
+  const currentAnswer = params.get("answer") || "";
+  const recent = params.getAll("recent").slice(0, 6);
+  if (!filters || !validPlaceId(current) || currentAnswer.length > 220 || recent.some((id) => !validPlaceId(id))) {
+    sendJson(response, 400, { message: "新信的案件條件不正確。" });
+    return;
+  }
+  const key = process.env.GOOGLE_MAPS_API_KEY;
+  if (!key) {
+    sendJson(response, 503, { message: "本機未設定 Places API 金鑰。" });
+    return;
+  }
+  const controller = new AbortController();
+  response.once("close", () => controller.abort());
+  try {
+    const place = await searchPlace(key, { ...filters, current, currentAnswer, recent }, AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]));
+    if (place) sendJson(response, 200, { place });
+    else sendJson(response, 404, { message: "目前找不到符合條件的另一個取證地點。請稍後再試。" });
+  } catch {
+    if (!response.destroyed) sendJson(response, 502, { message: "目前無法取得新信的取證地點。請稍後再試。" });
+  }
+}
+
 const server = createServer(async (request, response) => {
   const activePort = server.address().port;
   const host = request.headers.host;
@@ -200,6 +229,10 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, `http://${host}`);
   if (url.pathname === "/api/case" && request.method === "POST") {
     await requestCase(request, response, url.searchParams);
+    return;
+  }
+  if (url.pathname === "/api/letters/next" && request.method === "POST") {
+    await requestNextLetter(request, response, url.searchParams);
     return;
   }
   if (url.pathname === "/api/place" && request.method === "GET") {

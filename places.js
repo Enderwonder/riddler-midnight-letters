@@ -1,6 +1,6 @@
 "use strict";
 
-const { locationTypes, normalizeName, pick } = require("./case-data.js");
+const { locationTypes, normalizeName, validPlaceId, placeAnswer, pick } = require("./case-data.js");
 const taiwanAreas = require("./taiwan-areas.js");
 
 const endpoint = "https://places.googleapis.com/v1/places";
@@ -23,7 +23,7 @@ function placeFromGoogle(result, filters = {}) {
   const name = normalizeName(result?.displayName?.text);
   const components = Array.isArray(result?.addressComponents) ? result.addressComponents : [];
   const inTaiwan = components.some((part) => part.types?.includes("country") && part.shortText === "TW");
-  if (!name || !inTaiwan || typeof result.id !== "string" || !/^[A-Za-z0-9_-]{1,384}$/.test(result.id) ||
+  if (!name || !inTaiwan || !validPlaceId(result.id) ||
       (result.businessStatus && result.businessStatus !== "OPERATIONAL")) return null;
   if (filters.type && (!Array.isArray(result.types) || !result.types.includes(filters.type))) return null;
 
@@ -70,11 +70,16 @@ async function searchPlace(key, filters, signal, request = fetch) {
   });
   if (!response.ok) throw new Error(`Places search HTTP ${response.status}`);
   const data = await response.json();
-  return pick((data.places || []).map((result) => placeFromGoogle(result, { ...filters, type: chosenType })).filter(Boolean)) ?? null;
+  const candidates = (data.places || [])
+    .map((result) => placeFromGoogle(result, { ...filters, type: chosenType }))
+    .filter((place) => place && place.id !== filters.current && placeAnswer(place) !== filters.currentAnswer);
+  const recent = new Set(filters.recent || []);
+  const unseen = candidates.filter((place) => !recent.has(place.id));
+  return pick(unseen.length ? unseen : candidates) ?? null;
 }
 
 async function lookupPlace(id, key, signal, request = fetch) {
-  if (!id || !/^[A-Za-z0-9_-]{1,384}$/.test(id)) return null;
+  if (!validPlaceId(id)) return null;
   const url = `${endpoint}/${encodeURIComponent(id)}?languageCode=en&regionCode=TW`;
   const response = await request(url, {
     headers: { "X-Goog-Api-Key": key, "X-Goog-FieldMask": placeFields.join(",") },

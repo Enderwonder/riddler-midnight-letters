@@ -24,6 +24,7 @@ const dialog = document.querySelector("#case-dialog");
 const notebook = document.querySelector("#field-notebook");
 const announcer = document.querySelector("#announcer");
 const online = location.protocol === "http:" || location.protocol === "https:";
+const letterPlaces = new Map(localCases.map(({ place }) => [place.id, place]));
 const savedGame = readStorage(storageKey);
 let game = loadGame(savedGame);
 let board = buildBoard(game.puzzle.place, game.scheme, game.fullAddress);
@@ -32,6 +33,7 @@ let view = "investigation";
 let report = "";
 let activeToken = "";
 let requestController = null;
+let letterController = null;
 
 function icon(name) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
@@ -49,6 +51,13 @@ function readStorage(key) {
   }
 }
 
+function caseFilters(saved = {}) {
+  const city = Object.hasOwn(taiwanAreas, saved.city) ? saved.city : "";
+  const district = city && Object.hasOwn(taiwanAreas[city].districts, saved.district) ? saved.district : "";
+  const type = Object.hasOwn(locationTypes, saved.type) ? saved.type : "";
+  return { city, district, type };
+}
+
 function loadGame(saved, resolvedPlace) {
   const best = saved?.best ?? readStorage("taiwan-midnight-case-v2")?.best;
   const bestScore = Number.isInteger(best) && best >= 1 ? best : null;
@@ -56,7 +65,7 @@ function loadGame(saved, resolvedPlace) {
   const puzzle = normalizeCase({ title: saved?.title, briefing: saved?.briefing, place });
   if (puzzle && validScheme(saved.scheme) && Number.isInteger(saved.caseNumber) && saved.caseNumber >= 1 && localCases[saved.localIndex]) {
     const fullAddress = saved.fullAddress === true;
-    const requestedType = Object.hasOwn(locationTypes, saved.requestedType) ? saved.requestedType : "";
+    const filters = caseFilters(saved.filters ?? { type: saved.requestedType });
     const layout = buildBoard(puzzle.place, saved.scheme, fullAddress);
     const letters = layout.flatMap((group) => group.cells.filter((cell) => cell.letter));
     if (saved.cellCount === letters.length && saved.wordCount === layout.length) {
@@ -69,11 +78,14 @@ function loadGame(saved, resolvedPlace) {
         const value = saved.notes?.[cell.position];
         return typeof value === "string" && /^[A-Z]$/.test(value) ? [[cell.position, value]] : [];
       }));
-      return { puzzle, fullAddress, requestedType, guesses, revealed, notes, memo: typeof saved.memo === "string" ? saved.memo.slice(0, 1200) : "", scheme: saved.scheme,
+      const history = Array.isArray(saved.history) ? saved.history.filter((entry) => validPlaceId(entry?.placeId) && Number.isInteger(entry.wordIndex) && entry.wordIndex >= 0) : [];
+      const pinned = [...new Set(Array.isArray(saved.pinned) ? saved.pinned : [])].filter((index) => Number.isInteger(index) && history[index]);
+      const legacyLosses = Number.isInteger(saved.legacyLosses) && saved.legacyLosses >= 0 ? saved.legacyLosses : revealed.length;
+      return { puzzle, fullAddress, filters, guesses, revealed, notes, history, pinned, legacyLosses, memo: typeof saved.memo === "string" ? saved.memo.slice(0, 1200) : "", scheme: saved.scheme,
         localIndex: saved.localIndex, caseNumber: saved.caseNumber, source: saved.source === "ai" ? "ai" : "local", won: saved.won === true, best: bestScore };
     }
   }
-  return { puzzle: localCases[0], fullAddress: true, requestedType: "", scheme: newScheme("easy"), guesses: {}, revealed: [], notes: {}, memo: "", won: false, best: bestScore, caseNumber: 1, localIndex: 0, source: "local" };
+  return { puzzle: localCases[0], fullAddress: true, filters: caseFilters(), scheme: newScheme("easy"), guesses: {}, revealed: [], notes: {}, history: [], pinned: [], legacyLosses: 0, memo: "", won: false, best: bestScore, caseNumber: 1, localIndex: 0, source: "local" };
 }
 
 function saveGame() {
@@ -117,7 +129,8 @@ function renderArea(exact = false) {
   return `<div class="area-strip"><span class="area-pin">${icon("pin")}</span><div class="area-name"><span>已知市區</span><b>${escapeText([place.cityZh, place.districtZh].filter(Boolean).join(" ") || `${place.city} ${place.district}`)}</b><small lang="en">${escapeText(`${place.city} · ${place.district}`)}</small></div><a class="area-link" href="${mapLink(place, exact)}" target="_blank" rel="noopener noreferrer">${exact ? "查閱地標" : "查看此區"} ${icon("arrow")}</a>${attribution(place)}</div>`;
 }
 
-function victims() { return game.revealed.length + 1; }
+function letterNumber() { return game.history.length + 1; }
+function victims() { return letterNumber() + game.legacyLosses; }
 function rank(count) { return ["S", "A", "B", "C"][count - 1] || "D"; }
 function number(value) { return String(value).padStart(2, "0"); }
 
@@ -126,7 +139,7 @@ function announce(message) { announcer.textContent = message; }
 function renderStats() {
   const items = [
     { icon: "person", tone: "red", label: "已知受害者", value: number(victims()), unit: "人" },
-    { icon: "mail", tone: "gold", label: "已公布單字", value: number(game.won ? board.length : game.revealed.length), unit: `/ ${number(board.length)}` },
+    { icon: "mail", tone: "gold", label: "已收到來信", value: number(letterNumber()), unit: "封" },
     { icon: "flag", tone: game.won ? "green" : "muted", label: "案件狀態", value: game.won ? "已逮捕" : "調查中", status: true },
   ];
   document.querySelector("#case-stats").innerHTML = items.map((item) => `
@@ -168,14 +181,14 @@ function renderInvestigation() {
   const stages = schemeStages(game.scheme);
   const guide = usesCellPositions(stages) ? "依符號依據從最後一層往回解。下排按照地點原本的字序填寫。" : "上排是代碼。下排填 A–Z，相同代碼會同步更新。";
   const area = !game.fullAddress || game.won ? renderArea(game.won) : "";
-  const category = game.requestedType ? `<span class="letter-category">類型 ${locationTypes[game.requestedType].label}</span>` : "";
+  const category = game.filters.type ? `<span class="letter-category">類型 ${locationTypes[game.filters.type].label}</span>` : "";
   return `<div class="investigation-layout">
-    <section class="panel evidence-panel" aria-labelledby="evidence-title">
+    <section class="panel evidence-panel" aria-labelledby="evidence-title" aria-busy="${Boolean(letterController)}">
       <div class="panel-heading"><div class="panel-title"><span class="heading-icon">${icon("mail")}</span><h2 id="evidence-title">來信解碼</h2></div><button class="quiet-button" type="button" data-action="notebook" aria-controls="field-notebook" aria-expanded="false">${icon("book")} 填字筆記</button></div>
       ${area}
       <form class="answer-form" id="answer-form" autocomplete="off">
         <div class="letter-paper">
-          <div class="letter-top"><span>${game.fullAddress ? "取證來信" : "取證地標"} <b>英文名稱</b></span><span>${category || `${board.length} 個單字`}</span></div>
+          <div class="letter-top"><span>第 ${number(letterNumber())} 封來信 <b>英文名稱</b></span><span>${category || `${board.length} 個單字`}</span></div>
           <p class="board-guide">${game.fullAddress ? "固定尾碼已列出，只填名稱。" : ""}${guide}</p>
           ${renderBoard()}
           ${game.fullAddress && !game.won ? attribution(game.puzzle.place) : ""}
@@ -184,7 +197,7 @@ function renderInvestigation() {
         <div class="answer-footer">
           <p id="filled-count"></p>
           <div class="answer-actions">
-            ${game.won ? '<button class="secondary-button" type="button" data-action="result">查看評級</button>' : `<button class="quiet-button clear-guess" type="button" data-action="clear">清除未確認字母</button><button class="primary-button" type="submit">${icon("target")} 提交地點</button>`}
+            ${game.won ? '<button class="secondary-button" type="button" data-action="result">查看評級</button>' : `<button class="quiet-button clear-guess" type="button" data-action="clear" ${letterController ? "disabled" : ""}>清除未確認字母</button><button class="primary-button" type="submit">${icon("target")} 提交地點</button>`}
           </div>
         </div>
       </form>
@@ -254,13 +267,37 @@ function renderReferenceTable(stage, index) {
     <div class="encoding-grid">${[...characters].map((character) => `<span><b>${character}</b> ${escapeText(tokenLabel(mode.encode(character, stage), stage.method))}</span>`).join("")}</div></details>`;
 }
 
+function readFragment(index) {
+  const entry = game.history[index];
+  const place = letterPlaces.get(entry?.placeId);
+  if (!place) return null;
+  const group = buildBoard(place, game.scheme, game.fullAddress)[entry.wordIndex];
+  return group ? { ...group, place } : null;
+}
+
+function renderFragment(index, compact = false) {
+  const fragment = readFragment(index);
+  const label = `第 ${number(index + 1)} 封信`;
+  if (!fragment) return `<button class="quiet-button" type="button" data-fragment="${index}">讀取${label}片段 ${icon("arrow")}</button>`;
+  const numbered = usesCellPositions(schemeStages(game.scheme));
+  const tokens = fragment.cells.map((cell) => {
+    if (!cell.letter) return `<span>${escapeText(cell.character)}</span>`;
+    return `<span>${numbered ? `<small>${cell.position}</small>` : ""}<code>${escapeText(tokenLabel(cell.code.token, cell.code.kind))}</code></span>`;
+  }).join("");
+  return `<div class="letter-fragment" data-fragment-card="${index}">
+    <div class="fragment-heading"><span>${label} · ${fragment.section.label}</span><b lang="en">${escapeText(fragment.word)}</b></div>
+    <div class="fragment-tokens" aria-label="原信代碼">${tokens}</div>
+    ${attribution(fragment.place)}
+    ${compact ? `<button class="text-button" type="button" data-fragment="${index}">查看片段 ${icon("arrow")}</button>` : ""}
+  </div>`;
+}
+
 function renderCluePanel() {
-  const last = game.revealed.at(-1);
+  const latest = game.history.length - 1;
   return `<section class="panel clue-panel" aria-labelledby="clue-title">
-    <div class="panel-heading"><div class="panel-title"><span class="heading-icon">${icon("file")}</span><h2 id="clue-title">追加來信</h2></div></div>
-    ${last === undefined ? '<p class="rule-caption">每答錯一輪，會增加一名受害者，也會公布一個正確英文單字。</p>' : `
-      <div class="clue-list">${game.revealed.slice().reverse().map((index) => `<div class="clue-word"><span>第 ${index + 1} 個單字</span><b lang="en">${escapeText(board[index].word)}</b></div>`).join("")}</div>`}
-    ${!game.won && board.some((group, index) => !game.revealed.includes(index) && group.cells.some((cell) => cell.letter)) ? `<button class="secondary-button clue-button" type="button" data-action="clue">${icon("mail")} 等待下一封信 <span>+1 人</span></button>` : ""}
+    <div class="panel-heading"><div class="panel-title"><span class="heading-icon">${icon("file")}</span><h2 id="clue-title">舊信片段</h2></div>${latest >= 0 ? `<span class="case-chip">${game.history.length} 份</span>` : ""}</div>
+    ${latest < 0 ? '<p class="rule-caption">答錯或等待會增加一名受害者，新信會指向另一個取證地點。上一封會留下可比對的片段。</p>' : renderFragment(latest, true)}
+    ${!game.won ? `<button class="secondary-button clue-button" type="button" data-action="clue" ${letterController ? "disabled" : ""}>${icon("mail")} ${letterController ? "正在接收新信…" : "等待下一封信"} <span>+1 人</span></button>` : ""}
   </section>`;
 }
 
@@ -278,7 +315,7 @@ function renderHandbook() {
   const stages = schemeStages(game.scheme);
   return `<div class="archive-layout"><section class="panel timeline">
     <div class="panel-heading"><div class="panel-title"><span class="heading-icon">${icon("book")}</span><h2>符號手冊</h2></div></div>
-    <div class="handbook-body"><h3>從最後套用的規則往回解</h3>${stages.slice().reverse().map((stage, index) => `<p><b>第 ${stages.length - index} 層 · ${modes[stage.method].label}</b><br>${methods[stage.method]}</p>`).join("")}<h3>把新詞當作對照</h3><p>追加來信公布的單字會填入原來的位置。可用浮動筆記手動記下其他代碼的推測。</p>
+    <div class="handbook-body"><h3>從最後套用的規則往回解</h3>${stages.slice().reverse().map((stage, index) => `<p><b>第 ${stages.length - index} 層 · ${modes[stage.method].label}</b><br>${methods[stage.method]}</p>`).join("")}<h3>比對舊信片段</h3><p>每封信沿用同一套編碼。把已確認的英文片段摘進筆記，與新信的代碼和格號比對。</p>
     <button type="button" class="secondary-button" data-action="notebook" aria-controls="field-notebook" aria-expanded="false">${icon("book")} 打開填字筆記</button></div>
     </section>${renderRulePanel()}</div>`;
 }
@@ -288,7 +325,8 @@ function renderArchive() {
     <div class="panel-heading"><div class="panel-title"><span class="heading-icon">${icon("file")}</span><h2>案件紀錄</h2></div><span class="case-chip">${game.source === "ai" ? "AI 案件" : "內建案件"}</span></div>
     <ol>
       ${game.won ? `<li><span class="timeline-dot timeline-success"></span><div><h3>已逮捕 <span>${rank(victims())} 級</span></h3><p lang="en">${escapeText(game.puzzle.place.name)}</p>${attribution(game.puzzle.place)}</div></li>` : ""}
-      ${game.revealed.map((index, turn) => `<li><span class="timeline-dot"></span><div><h3>第 ${turn + 2} 封來信 <span>增加 1 名受害者</span></h3><p>第 ${index + 1} 個單字是 <b lang="en">${escapeText(board[index].word)}</b>。</p></div></li>`).reverse().join("")}
+      <li><span class="timeline-dot"></span><div><h3>第 ${number(letterNumber())} 封來信</h3><p>這封信指向本輪的取證地點。</p></div></li>
+      ${game.history.map((entry, index) => `<li><span class="timeline-dot"></span><div><h3>第 ${number(index + 1)} 封來信 <span>${entry.waited ? "等待新信" : "未能截獲"}，增加 1 名受害者</span></h3><p>已封存一組英文與原信代碼。</p></div><button class="quiet-button" type="button" data-fragment="${index}">查看片段</button></li>`).reverse().join("")}
       <li><span class="timeline-dot"></span><div><h3>案件開始 <span>1 名受害者</span></h3><p>刑事組已收到加密地點的第一封來信。</p></div></li>
     </ol></section><aside class="panel best-panel"><div class="panel-heading"><div class="panel-title"><span class="heading-icon">${icon("flag")}</span><h2>最佳紀錄</h2></div></div>
     <div class="best-body">${game.best === null ? '<p>結案後，會記下最少受害人數。</p>' : `<div class="best-rank">${rank(game.best)}<span>級</span></div><p>最少 ${game.best} 名受害者</p>`}
@@ -321,7 +359,7 @@ function updateBoard() {
   }
   document.querySelector("#filled-count").textContent = `已填 ${filled} / ${cells.length} 格`;
   const submit = viewContent.querySelector('button[type="submit"]');
-  if (submit) submit.disabled = filled === 0;
+  if (submit) submit.disabled = filled === 0 || Boolean(letterController);
 }
 
 function focusCell(index, direction = 1) {
@@ -358,6 +396,7 @@ function renderNotebook() {
   });
   notebook.innerHTML = `<div class="field-notebook-heading"><h2 id="notebook-title">填字筆記</h2><button class="close-dialog" type="button" data-action="close-notebook" aria-label="關閉填字筆記">${icon("close")}</button></div>
     <p>${numbered ? "依信紙上的格號記錄推測。" : "寫下代碼可能代表的字母。"}${shuffled ? "「帶入」會按換位規則填回原序。" : ""}</p>
+    ${game.pinned.length ? `<section class="pinned-fragments" aria-label="摘錄的舊信片段"><h3>舊信摘錄</h3>${game.pinned.map((index) => renderFragment(index)).join("")}</section>` : ""}
     <div class="field-notes-grid">${rows.map((cell) => `<div class="field-note-row${cell.code.token.length > 7 ? " field-note-long" : ""}"><label><span>${numbered ? `<small>第 ${cell.position} 格</small>` : ""}<b>${escapeText(tokenLabel(cell.code.token, cell.code.kind))}</b></span><input type="text" maxlength="1" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" data-note="${cell.position}" aria-label="第 ${cell.position} 格代碼筆記" value="${game.notes[cell.position] || ""}"></label><button class="quiet-button" type="button" data-copy-note="${cell.position}" aria-label="帶入第 ${cell.position} 格的筆記" title="帶入答案" ${game.notes[cell.position] && !game.won ? "" : "disabled"}>${icon("arrow")}</button></div>`).join("")}</div>
     <label class="scratchpad">自由筆記<textarea data-memo rows="2" maxlength="1200" placeholder="例如位置運算的計算式">${escapeText(game.memo)}</textarea></label>`;
 }
@@ -390,7 +429,7 @@ function copyNote(position) {
 }
 
 function submitAnswer(takeClue = false) {
-  if (game.won) return;
+  if (game.won || letterController) return;
   const known = knownLetters();
   const wrong = board.map((group) => group.cells.some((cell) => cell.letter && (known.get(cell.key) || game.guesses[cell.key]) !== cell.letter));
 
@@ -405,19 +444,75 @@ function submitAnswer(takeClue = false) {
     return;
   }
 
-  const unrevealed = board.flatMap((group, index) => group.cells.some((cell) => cell.letter) && !game.revealed.includes(index) ? [index] : []);
-  const revealed = unrevealed.find((index) => wrong[index]) ?? unrevealed[0];
-  if (revealed === undefined) return;
-  game.revealed.push(revealed);
-  for (const token of knownLetters().keys()) delete game.guesses[token];
-  activeToken = "";
-  newReport(`${takeClue ? "新來信已送達。" : "這次的地名還有空格或錯字。"}第 ${revealed + 1} 個單字是 ${board[revealed].word}，已帶入對應字母。`);
-  saveGame();
+  const available = board.flatMap((group, index) => group.cells.some((cell) => cell.letter) ? [index] : []);
+  const unrevealed = available.filter((index) => !game.revealed.includes(index));
+  const wordIndex = unrevealed.find((index) => wrong[index] && board[index].section.id === "landmark") ??
+    unrevealed.find((index) => wrong[index]) ?? unrevealed[0] ?? available[0];
+  void advanceLetter(wordIndex, takeClue);
+}
+
+async function nextLetterPlace(current, signal) {
+  const previous = current.puzzle.place;
+  if (previous.source === "catalog") {
+    const index = localCases.findIndex(({ place }) => place.id === previous.id);
+    return localCases[(index + 1) % localCases.length].place;
+  }
+  if (!online) throw new Error("請透過本機伺服器開啟遊戲，以查詢新信的取證地點。");
+  const params = new URLSearchParams({ current: previous.id, answer: placeAnswer(previous) });
+  for (const [key, value] of Object.entries(current.filters)) if (value) params.set(key, value);
+  for (const entry of current.history.slice(-6)) params.append("recent", entry.placeId);
+  const response = await fetch(`/api/letters/next?${params}`, { method: "POST", signal });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.message || "無法載入下一封信，請再試一次。");
+  return result.place;
+}
+
+async function advanceLetter(wordIndex, waited) {
+  const current = game;
+  const previous = current.puzzle.place;
+  const word = board[wordIndex]?.word;
+  if (!word) return;
+  const controller = new AbortController();
+  letterController = controller;
+  newReport("正在確認下一封來信的取證地點…");
   render();
-  const next = focusCell(0) || viewContent.querySelector('button[type="submit"]');
-  next?.scrollIntoView({ block: "nearest" });
-  if (next?.tagName === "BUTTON") next.focus({ preventScroll: true });
-  announce(report);
+  let advanced = false;
+  try {
+    const place = await nextLetterPlace(current, controller.signal);
+    if (game !== current || controller.signal.aborted) return;
+    const puzzle = normalizeCase({ ...current.puzzle, place });
+    if (!puzzle || place.id === previous.id || placeAnswer(place) === placeAnswer(previous)) {
+      throw new Error("下一封信需要不同的取證地點。請再試一次。");
+    }
+    const nextBoard = buildBoard(puzzle.place, current.scheme, current.fullAddress);
+    const nextCells = nextBoard.flatMap((group) => group.cells.filter((cell) => cell.letter));
+    letterPlaces.set(previous.id, previous);
+    current.history.push({ placeId: previous.id, wordIndex, waited });
+    current.puzzle = puzzle;
+    current.guesses = {};
+    current.revealed = [];
+    current.notes = {};
+    board = nextBoard;
+    cells = nextCells;
+    activeToken = "";
+    newReport(`${waited ? "又發生了一起案件。" : "這次沒能解出完整地點。"}舊信片段「${word}」已封存，第 ${number(letterNumber())} 封信指向新的取證地點。`);
+    saveGame();
+    advanced = true;
+  } catch (error) {
+    if (game === current && !controller.signal.aborted) {
+      newReport(error instanceof TypeError ? "暫時無法連上新信服務，請再試一次。" : error.message);
+    }
+  } finally {
+    if (letterController === controller) letterController = null;
+    if (game === current && !controller.signal.aborted) {
+      render();
+      if (advanced && notebook.matches(":popover-open")) renderNotebook();
+      if (advanced && view === "investigation" && !dialog.open && !notebook.matches(":popover-open")) {
+        focusCell(0)?.scrollIntoView({ block: "nearest" });
+      }
+      announce(report);
+    }
+  }
 }
 
 function showDialog(title, body, actions = "", badge = "") {
@@ -427,11 +522,63 @@ function showDialog(title, body, actions = "", badge = "") {
   dialog.querySelector(".close-dialog").focus();
 }
 
+async function fetchLetterPlace(id) {
+  const params = new URLSearchParams({ id });
+  const response = await fetch(`/api/place?${params}`);
+  const result = await response.json();
+  if (!response.ok || result.place?.id !== id) throw new Error("無法重新載入該封信的資料。");
+  return result.place;
+}
+
+async function showFragment(index) {
+  const current = game;
+  const entry = current.history[index];
+  if (!entry) return;
+  const title = `第 ${number(index + 1)} 封信 · 已確認片段`;
+  const close = '<button class="secondary-button" type="button" data-action="close">返回調查</button>';
+  if (!letterPlaces.has(entry.placeId)) {
+    showDialog(title, `<p data-loading-fragment="${index}" role="status">正在讀取舊信片段…</p>`, close);
+    try {
+      const place = await fetchLetterPlace(entry.placeId);
+      const stillOpen = dialog.open && dialog.querySelector(`[data-loading-fragment="${index}"]`);
+      if (game !== current || !stillOpen) return;
+      const puzzle = normalizeCase({ ...current.puzzle, place });
+      if (!puzzle) throw new Error("Invalid place");
+      letterPlaces.set(place.id, puzzle.place);
+    } catch {
+      if (game === current && dialog.open && dialog.querySelector(`[data-loading-fragment="${index}"]`)) {
+        showDialog(title, '<p>暫時無法讀取這封舊信。可以稍後再試。</p>', close);
+      }
+      return;
+    }
+  }
+  if (!readFragment(index)) {
+    showDialog(title, '<p>這封舊信的片段目前無法還原。</p>', close);
+    return;
+  }
+  const button = current.pinned.includes(index) ? "開啟填字筆記" : "摘入填字筆記";
+  showDialog(title, `${renderFragment(index)}<p>上方是已確認的英文和舊信原碼。用同一套規則比對本輪的新信。</p>`,
+    `${close}<button class="primary-button" type="button" data-pin-fragment="${index}">${icon("book")} ${button}</button>`);
+}
+
+function pinFragment(index) {
+  if (!game.history[index]) return;
+  if (!game.pinned.includes(index)) {
+    game.pinned.push(index);
+    saveGame();
+  }
+  dialog.close();
+  renderNotebook();
+  notebook.showPopover();
+  syncNotebookButtons();
+}
+
 function showHelp() {
   showDialog("遊戲說明", `<ol class="help-steps">
     <li><b>讀取證來信。</b> ${game.fullAddress ? "依序填寫縣市、行政區和取證地標的英文名稱。City、District 等尾碼已經列出。" : "左上已列出市和區。只要填寫取證地標的英文名稱。"}</li>
     <li><b>逐層還原。</b> 從八種編碼隨機抽取。簡單一種、普通兩種、困難三種。依符號依據從最後一層往回解，也能打開填字筆記。</li>
-    <li><b>提交完整地名。</b> 答錯或等待會增加 1 名受害者，並公布一個英文單字。可以繼續作答，直到地標正確。</li>
+    <li><b>追查下一封信。</b> 答錯或等待會增加 1 名受害者，新信會指向另一個地點。上一封的部分英文和原碼會封存，可以摘進填字筆記再比對。</li>
+    <li><b>阻止下一起案件。</b> 在本輪解出完整地名就能取得證物、結束追查。</li>
     </ol><p class="rank-key">1 人受害為 S 級，2 人為 A 級，3 人為 B 級，4 人為 C 級，5 人以上為 D 級。</p>`,
     '<button class="primary-button" type="button" data-action="close">返回調查</button>');
 }
@@ -470,9 +617,12 @@ function refreshCaseButtons() {
   dialog.querySelector('[data-action="local-case"]').disabled = filtered || Boolean(requestController);
 }
 
-function startCase(puzzle, difficulty, source, localIndex, notice = "", requestedType = "") {
+function startCase(puzzle, difficulty, source, localIndex, notice = "", filters = caseFilters()) {
+  letterController?.abort();
+  letterController = null;
   const scheme = newScheme(difficulty);
-  game = { puzzle, scheme, source, localIndex, fullAddress: true, requestedType, caseNumber: game.caseNumber + 1, best: game.best, guesses: {}, revealed: [], notes: {}, memo: "", won: false };
+  game = { puzzle, scheme, source, localIndex, fullAddress: true, filters, caseNumber: game.caseNumber + 1, best: game.best,
+    guesses: {}, revealed: [], notes: {}, history: [], pinned: [], legacyLosses: 0, memo: "", won: false };
   board = buildBoard(puzzle.place, scheme, game.fullAddress);
   cells = board.flatMap((group) => group.cells.filter((cell) => cell.letter));
   view = "investigation";
@@ -514,7 +664,7 @@ async function startAiCase() {
       status.textContent = typeof result.message === "string" ? result.message : "AI 沒有回傳可用的案件。";
       return;
     }
-    startCase(puzzle, difficulty, "ai", game.localIndex, result.notice || "", filters.type);
+    startCase(puzzle, difficulty, "ai", game.localIndex, result.notice || "", filters);
   } catch {
     if (!controller.signal.aborted && dialog.open) status.textContent = "無法連上出題服務。可以重試，或選擇內建案件。";
   } finally {
@@ -527,12 +677,9 @@ async function startAiCase() {
 async function restoreGoogleCase(saved) {
   const current = game;
   try {
-    const params = new URLSearchParams({ id: saved.placeId });
-    const response = await fetch(`/api/place?${params}`);
-    const result = await response.json();
+    const place = await fetchLetterPlace(saved.placeId);
     if (game !== current || Object.keys(game.guesses).length || game.revealed.length || Object.keys(game.notes).length || game.memo || game.won) return;
-    if (!response.ok || result.place?.id !== saved.placeId) throw new Error("Place unavailable");
-    const restored = loadGame(saved, result.place);
+    const restored = loadGame(saved, place);
     if (restored.puzzle.place.id !== saved.placeId) throw new Error("Place changed");
     game = restored;
     board = buildBoard(game.puzzle.place, game.scheme, game.fullAddress);
@@ -675,7 +822,7 @@ document.querySelectorAll("[data-icon]").forEach((element) => { element.innerHTM
 document.addEventListener("click", (event) => {
   const button = event.target.closest("button");
   if (!button) return;
-  const { action, view: nextView, copyNote: notePosition } = button.dataset;
+  const { action, view: nextView, copyNote: notePosition, fragment, pinFragment: pin } = button.dataset;
   if (nextView) {
     view = nextView;
     activeToken = "";
@@ -683,6 +830,8 @@ document.addEventListener("click", (event) => {
   } else if (action === "help") showHelp();
   else if (action === "notebook") toggleNotebook();
   else if (action === "close-notebook") notebook.hidePopover();
+  else if (fragment !== undefined) void showFragment(Number(fragment));
+  else if (pin !== undefined) pinFragment(Number(pin));
   else if (notePosition) copyNote(Number(notePosition));
   else if (action === "restart") showNewCase();
   else if (action === "close") dialog.close();
