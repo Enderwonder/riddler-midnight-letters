@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101114">
+  <meta name="description" content="逐字比對來信代碼，拼出謎語人的下一個目標。">
+  <title>謎語人｜午夜來信</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="taiwan-areas.js" defer></script>
+  <script src="case-data.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <button class="brand" type="button" data-view="investigation" aria-label="謎語人調查室">
+        <span class="brand-symbol" data-icon="brand"></span>
+        <span class="brand-name">謎語人<span>THE CIPHER CASE</span></span>
+      </button>
+      <nav class="navigation" aria-label="案件導覽">
+        <button type="button" data-view="investigation" aria-current="page">調查室</button>
+        <button type="button" data-view="handbook">解碼規則</button>
+        <button type="button" data-view="archive">案件紀錄</button>
+      </nav>
+      <div class="header-actions">
+        <button class="help-button" type="button" data-action="help" aria-label="遊戲說明"><span data-icon="help"></span><span class="help-label">遊戲說明</span></button>
+        <button class="help-button new-case-button" type="button" data-action="restart"><span data-icon="sparkle"></span><span>新案件</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell" id="main">
+    <section class="case-banner" aria-labelledby="case-title">
+      <div class="banner-content">
+        <p class="case-id"><span></span> 午夜特案組 <b>/</b> 案件 <strong id="case-number">001</strong></p>
+        <h1 id="case-title">午夜來信</h1>
+        <p id="case-summary">謎語人留下了一封信。下一份證物的地點，就藏在這些符號裡。</p>
+      </div>
+      <div class="banner-marker" aria-hidden="true">
+        <span data-icon="pin"></span><span>臺灣<span class="banner-marker-en">TAIWAN</span></span>
+      </div>
+    </section>
+    <section class="case-stats" aria-label="調查進度" id="case-stats"></section>
+    <div class="view-content" id="view-content"></div>
+    <div id="announcer" class="sr-only" role="status"></div>
+    <footer class="site-footer">
+      <span>臺灣場景 <span class="footer-divider">/</span> 虛構案件與真實地標</span>
+      <span>進度會保存在此瀏覽器</span>
+    </footer>
+  </main>
+
+  <dialog id="case-dialog" aria-labelledby="dialog-title"></dialog>
+  <aside popover="manual" id="field-notebook" class="field-notebook" role="dialog" aria-labelledby="notebook-title"></aside>
+</body>
+</html>
