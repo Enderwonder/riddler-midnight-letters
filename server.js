@@ -3,8 +3,10 @@
 const { createServer } = require("node:http");
 const { readFile } = require("node:fs/promises");
 const { join } = require("node:path");
-const { normalizeCase, validPlaceId, localCases, locationTypes, pick } = require("./case-data.js");
-const { searchPlace, lookupPlace } = require("./places.js");
+const { normalizeCase, validPlaceId, osmPlacePath, localCases, locationTypes, pick, caseOptions, letterContext, writtenLetter,
+  composeLetter, letterLimits, letterVoices } = require("./case-data.js");
+const { lookupPlace } = require("./places.js");
+const { searchOsmPlace, lookupOsmPlace } = require("./osm-places.js");
 const taiwanAreas = require("./taiwan-areas.js");
 
 try {
@@ -41,7 +43,7 @@ function sendJson(response, status, payload) {
 
 function chatEndpoint(base) {
   const url = new URL(base);
-  const local = url.hostname === "127.0.0.1" || url.hostname === "localhost";
+  const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
   if ((url.protocol !== "https:" && !(local && url.protocol === "http:")) || url.username || url.password || url.search || url.hash) {
     throw new Error("Invalid provider URL");
   }
@@ -50,14 +52,24 @@ function chatEndpoint(base) {
   return url;
 }
 
-function readCase(content, place) {
-  if (typeof content !== "string") return null;
-  const json = content.trim().replace(/^<think>[\s\S]*?<\/think>\s*/i, "").replace(/^```(?:json)?\s*|\s*```$/gi, "");
+function aiSettings() {
+  const { AI_BASE_URL: base, AI_MODEL: model, AI_API_KEY: key } = process.env;
+  if (!base || !model) return null;
   try {
-    return normalizeCase({ ...JSON.parse(json), place });
-  } catch {
-    return null;
-  }
+    const endpoint = chatEndpoint(base);
+    if (!key && !["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname)) return null;
+    return { endpoint, model, key };
+  } catch { return null; }
+}
+
+function readOptions(params) {
+  return caseOptions({ difficulty: params.get("difficulty"), text: params.get("text"), layers: params.get("layers"), ai: params.get("ai") === "1" });
+}
+
+function readJsonOutput(content) {
+  if (typeof content !== "string") return null;
+  try { return JSON.parse(content.trim().replace(/^<think>[\s\S]*?<\/think>\s*/i, "").replace(/^```(?:json)?\s*|\s*```$/gi, "")); }
+  catch { return null; }
 }
 
 function readFilters(params) {
@@ -69,62 +81,37 @@ function readFilters(params) {
   return { city, district, type };
 }
 
-async function generate(response, endpoint, model, key, filters, signal) {
-  const fallback = pick(localCases);
-  const mapsKey = process.env.GOOGLE_MAPS_API_KEY;
-  const filtered = Boolean(filters.city || filters.district || filters.type);
-  if (filtered && !mapsKey) {
-    sendJson(response, 503, { message: "指定出題需要 Google Places API 金鑰。" });
-    return;
-  }
-  let mapPlace = null;
-  if (mapsKey) {
-    try {
-      mapPlace = await searchPlace(mapsKey, filters, AbortSignal.any([signal, AbortSignal.timeout(10000)]));
-    } catch {
-      if (filtered && !signal.aborted) {
-        sendJson(response, 502, { message: "目前無法查詢 Google Maps。請稍後再試。" });
-        return;
-      }
-    }
-  }
-  if (signal.aborted) return;
-  if (filtered && !mapPlace) {
-    sendJson(response, 404, { message: "找不到符合條件、具英文名稱的地點。可以放寬行政區或地點類型。" });
-    return;
-  }
-  const place = mapPlace ?? fallback.place;
-  const notice = mapPlace ? "" : mapsKey ? "地圖查詢未取得可用的地標。本題採用已查證的地標。" : "本題採用已查證的地標。";
-  const prompt = `為臺灣背景的虛構填字推理遊戲寫一段開場。回覆單一 JSON 物件，只包含 title、briefing 兩個字串。title 用繁體中文，最多 12 個字。briefing 用台灣慣用繁體中文，40 到 100 字，只描寫地方氣氛及收到一封告知取證地點的代碼來信。不得提供地名、真實人物、暴力行動、時間表、座標或地址。可取材於騎樓、雨聲、海風、老街或茶攤。範例格式為 {"title":"散場以後","briefing":"騎樓下的紙袋被雨打濕，裡面有一封只寫著代碼的信。值班員小心收起信紙，等人來逐格辨認。"}。請創作新的標題與敘述。`;
-  const upstream = await fetch(endpoint, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model,
-      messages: [{ role: "user", content: prompt }],
-      max_tokens: 2048,
-      stream: false,
-    }),
-    redirect: "error",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]),
-  });
+async function askModel(prompt, signal) {
+  const config = aiSettings();
+  if (!config || generating) return null;
+  const { endpoint, model, key } = config;
+  generating = true;
+  try {
+    const upstream = await fetch(endpoint, {
+      method: "POST", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]),
+      headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 1800, stream: false }),
+    });
+    if (!upstream.ok) { await upstream.body?.cancel(); return null; }
+    return readJsonOutput((await upstream.json()).choices?.[0]?.message?.content);
+  } catch { return null; }
+  finally { generating = false; }
+}
 
-  if (!upstream.ok) {
-    await upstream.body?.cancel();
-    const status = upstream.status;
-    const message = status === 401 || status === 403 ? "出題服務的金鑰或模型權限未通過驗證。" :
-      status === 429 ? "出題服務目前忙碌，請稍後重試。" : `出題服務回傳 HTTP ${status}。可重試或繼續玩內建案件。`;
-    sendJson(response, 502, { message });
-    return;
-  }
+const aiLetterInstructions = {
+  easy: "Exactly 3 short sentences in this order: taunt the cops, state the exact fictional place using [[PLACE]], announce [[VICTIM]] is next. Keep each sentence simple.",
+  normal: "Exactly 3 natural English sentences, in any order. Mention [[PLACE]] as the place, [[VICTIM]] as the next character, and lightly mock the detectives.",
+  hard: "Exactly 3 fairly long English sentences. Weave [[PLACE]] in as a vague clue, mention [[VICTIM]], and mock the police. Make the sentences atmospheric, varying which sentence carries each clue.",
+  real: "3 to 6 English sentences. Weave [[PLACE]] in as a deliberately vague clue, refer to [[VICTIM]] only by the provided slot, and taunt the cops. Vary sentence order and voice.",
+};
 
-  const result = await upstream.json();
-  const puzzle = readCase(result.choices?.[0]?.message?.content, place);
-  if (!puzzle) {
-    sendJson(response, 502, { message: "AI 回傳的案件格式不完整，請再試一次。" });
-    return;
-  }
-  sendJson(response, 200, { case: puzzle, notice });
+async function writeCaseLetter(place, options, filters, params, signal) {
+  const recent = (key) => params.getAll(key).slice(0, 12).filter((value) => value.length <= 60);
+  const context = letterContext(options.text, filters.type, place, recent("victim"), recent("scene"));
+  const [minimum, maximum] = letterLimits[context.text];
+  const prompt = `${aiLetterInstructions[context.text]} Voice: ${letterVoices[context.voice]}. This is a fictional English cipher game. Use only the placeholders [[PLACE]] and [[VICTIM]] for names and places, exactly once each. Include the word cops, police, or detectives. The game adds the signature. No other location, person, address, time, graphic violence, or methods. Output JSON only: {"sentences":["First sentence.","Second sentence.","Third sentence."]}. Use ASCII letters, spaces, apostrophe, comma, dash, and a single sentence-ending period, question mark, or exclamation per sentence. Aim for ${minimum + 10} to ${maximum - 20} characters combined before slot substitution.`;
+  const output = options.ai ? await askModel(prompt, signal) : null;
+  return composeLetter(context, output?.sentences, "ai") || writtenLetter(context);
 }
 
 function allowedRequest(request) {
@@ -134,7 +121,7 @@ function allowedRequest(request) {
 
 async function requestCase(request, response, params) {
   if (!allowedRequest(request)) {
-    sendJson(response, 403, { message: "請從遊戲頁面啟動 AI 出題。" });
+    sendJson(response, 403, { message: "請從遊戲頁面啟動出題。" });
     return;
   }
   const filters = readFilters(params);
@@ -142,34 +129,38 @@ async function requestCase(request, response, params) {
     sendJson(response, 400, { message: "出題條件不正確，請重新選擇縣市、行政區與地點類型。" });
     return;
   }
-  const { AI_BASE_URL: base, AI_MODEL: model, AI_API_KEY: key } = process.env;
-  if (!base || !model || !key) {
-    sendJson(response, 503, { message: "請在遊戲資料夾的 .env 填寫 AI_BASE_URL、AI_MODEL 和 AI_API_KEY，然後重新啟動伺服器。" });
-    return;
-  }
-  let endpoint;
+  const options = readOptions(params);
+  const local = params.has("local") ? localCases[Number(params.get("local"))] : null;
+  if (params.has("local") && !local) { sendJson(response, 400, { message: "找不到這個內建案件。" }); return; }
+  let place;
   try {
-    endpoint = chatEndpoint(base);
+    place = local?.place ?? await searchOsmPlace(filters);
   } catch {
-    sendJson(response, 503, { message: "AI_BASE_URL 格式無法使用，請確認服務的 API 網址。" });
+    sendJson(response, 503, { message: "臺灣 OSM 地點資料目前無法讀取。你可以先玩內建案件。" });
     return;
   }
-  if (generating) {
-    sendJson(response, 409, { message: "正在處理另一個出題請求，請稍後重試。" });
+  if (response.destroyed) return;
+  if (!place) {
+    sendJson(response, 404, { message: "這組條件沒有足夠的英文地標供換信使用。請放寬行政區或地點類型。" });
     return;
   }
+  const fallback = { ...(local ?? pick(localCases)), place };
   const controller = new AbortController();
   response.once("close", () => controller.abort());
-  generating = true;
-  try {
-    await generate(response, endpoint, model, key, filters, controller.signal);
-  } catch (error) {
-    if (!response.destroyed) {
-      sendJson(response, 502, { message: error.name === "TimeoutError" ? "出題等候逾時。可以重試，或選擇內建案件。" : "無法取得 AI 出題回應。可以重試，或選擇內建案件。" });
-    }
-  } finally {
-    generating = false;
+  if (options.text !== "baby") {
+    const letter = await writeCaseLetter(place, options, filters, params, controller.signal);
+    if (response.destroyed) return;
+    const puzzle = normalizeCase({ title: "午夜來信", briefing: "謎語人寄來了新的加密信件。從信中找出下一個目標與場景線索。", place, letter });
+    if (!puzzle?.letter) { sendJson(response, 500, { message: "來信格式無法使用，請再試一次。" }); return; }
+    sendJson(response, 200, { case: puzzle, story: letter.source, notice: options.ai && letter.source !== "ai" ? "AI 來信暫時無法使用，這封信採用內建內容。" : "" });
+    return;
   }
+  const prompt = "為臺灣背景的虛構填字推理遊戲寫簡短開場。回覆 JSON 物件，包含 title 和 briefing。title 為 12 個繁體中文字內，briefing 為 40 到 100 字的繁體中文。描寫收到一封告知取證地點的代碼字條。不要加入地名、真實人物、暴力行動、時間表、座標或地址。";
+  const output = options.ai ? await askModel(prompt, controller.signal) : null;
+  const puzzle = output ? normalizeCase({ title: output.title, briefing: output.briefing, place }) : null;
+  if (response.destroyed) return;
+  if (puzzle) sendJson(response, 200, { case: puzzle, story: "ai" });
+  else sendJson(response, 200, { case: fallback, notice: options.ai ? "AI 開場暫時無法使用，本案採用內建敘事。" : "" });
 }
 
 async function requestPlace(request, response, id) {
@@ -177,12 +168,13 @@ async function requestPlace(request, response, id) {
     sendJson(response, 403, { message: "請從遊戲頁面查詢案件地標。" });
     return;
   }
-  if (!process.env.GOOGLE_MAPS_API_KEY) {
-    sendJson(response, 503, { message: "本機未設定 Places API 金鑰。" });
+  if (!validPlaceId(id)) {
+    sendJson(response, 400, { message: "地標識別碼不正確。" });
     return;
   }
   try {
-    const place = await lookupPlace(id, process.env.GOOGLE_MAPS_API_KEY, AbortSignal.timeout(10000));
+    const key = process.env.GOOGLE_MAPS_API_KEY;
+    const place = osmPlacePath(id) ? await lookupOsmPlace(id) : key ? await lookupPlace(id, key, AbortSignal.timeout(10000)) : null;
     if (place) sendJson(response, 200, { place });
     else sendJson(response, 404, { message: "找不到可用的地標。" });
   } catch {
@@ -203,17 +195,16 @@ async function requestNextLetter(request, response, params) {
     sendJson(response, 400, { message: "新信的案件條件不正確。" });
     return;
   }
-  const key = process.env.GOOGLE_MAPS_API_KEY;
-  if (!key) {
-    sendJson(response, 503, { message: "本機未設定 Places API 金鑰。" });
-    return;
-  }
-  const controller = new AbortController();
-  response.once("close", () => controller.abort());
   try {
-    const place = await searchPlace(key, { ...filters, current, currentAnswer, recent }, AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]));
-    if (place) sendJson(response, 200, { place });
-    else sendJson(response, 404, { message: "目前找不到符合條件的另一個取證地點。請稍後再試。" });
+    const localIndex = localCases.findIndex((entry) => entry.place.id === current);
+    const place = localIndex >= 0 ? localCases[(localIndex + 1) % localCases.length].place : await searchOsmPlace({ ...filters, current, currentAnswer, recent });
+    if (response.destroyed) return;
+    if (!place) { sendJson(response, 404, { message: "目前找不到符合條件的另一個取證地點。請稍後再試。" }); return; }
+    const options = readOptions(params);
+    const controller = new AbortController();
+    response.once("close", () => controller.abort());
+    const letter = options.text === "baby" ? null : await writeCaseLetter(place, options, filters, params, controller.signal);
+    if (!response.destroyed) sendJson(response, 200, { place, letter, notice: options.ai && letter && letter.source !== "ai" ? "AI 暫時無法撰寫新信，已採用內建內容。" : "" });
   } catch {
     if (!response.destroyed) sendJson(response, 502, { message: "目前無法取得新信的取證地點。請稍後再試。" });
   }
@@ -227,6 +218,10 @@ const server = createServer(async (request, response) => {
     return;
   }
   const url = new URL(request.url, `http://${host}`);
+  if (url.pathname === "/api/letter-options" && request.method === "GET") {
+    sendJson(response, 200, { ai: Boolean(aiSettings()) });
+    return;
+  }
   if (url.pathname === "/api/case" && request.method === "POST") {
     await requestCase(request, response, url.searchParams);
     return;

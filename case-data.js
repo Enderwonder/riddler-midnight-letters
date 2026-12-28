@@ -7,18 +7,55 @@ const morseDigits = ["-----", ".----", "..---", "...--", "....-", ".....", "-...
 const base64Letters = [...alphabet].map((letter) => btoa(letter));
 const otherAscii = Array.from({ length: 94 }, (_, index) => String.fromCharCode(index + 33)).filter((character) => !alphabet.includes(character));
 const difficultyLevels = {
-  easy: { label: "簡單", count: 1 },
-  normal: { label: "普通", count: 2 },
-  hard: { label: "困難", count: 3 },
+  baby: { label: "寶寶", count: 1, caption: "原本的地點填字" },
+  easy: { label: "簡單", count: 1, caption: "短句 · 固定線索順序" },
+  normal: { label: "普通", count: 2, caption: "一般口吻 · 線索順序可變" },
+  hard: { label: "困難", count: 3, caption: "長信 · 模糊地點" },
+  real: { label: "真實", count: 3, adjustable: true, caption: "不同口吻 · 部分姓名" },
+  custom: { label: "自訂", count: 1, adjustable: true, caption: "自選文風和層數" },
+};
+const signaturePrefix = "Killer";
+const killerNames = ["Mavren", "Orlix", "Virel", "Nocten", "Eldrix", "Nivor", "Velric", "Arven", "Noxley", "Sable", "Kestrel", "Orren", "Sivren", "Varnel", "Talvor", "Zerith"];
+const letterLimits = { easy: [24, 100, 3], normal: [70, 190, 3], hard: [120, 260, 3], real: [95, 310, 6] };
+const letterVoices = { dry: "冷淡譏諷", literary: "唯美優雅", coarse: "粗魯粗俗" };
+const firstNames = ["Marena", "Corvin", "Liora", "Evren", "Anwen", "Ivara", "Tavin", "Riona", "Neris", "Soren", "Della", "Vesper"];
+const lastNames = ["Vey", "Holloway", "Briar", "Alder", "Quill", "Ashford", "Vale", "Morrow", "Thorne", "Wren", "Fenn", "Reed"];
+const fictionalSites = {
+  restaurant: ["restaurant", "Lantern Table", "Silver Plum Kitchen", "Quiet Ember Diner", "Copper Finch Bistro"],
+  cafe: ["cafe", "Juniper Glass Cafe", "Blue Kettle Cafe", "Soft Harbor Cafe", "Moss Paper Cafe"],
+  store: ["shop", "Ivy Ledger Shop", "Moon Thread Books", "Paper Finch Store", "North Star Curios"],
+  tourist_attraction: ["park", "Cedar Lantern Park", "Stillwater Garden", "Glass Willow Park", "Paper Moon Gardens"],
+  museum: ["museum", "Silver Compass Museum", "Driftwood Archive", "Hollow Bell Museum", "Juniper Clock Gallery"],
+};
+const letterDrafts = {
+  easy: [
+    ["The cops are slow.", "I will be at [[PLACE]].", "[[VICTIM]] is next."],
+    ["Nice try, detectives.", "Look at [[PLACE]].", "The next name is [[VICTIM]]."],
+    ["The police missed it again.", "My next stop is [[PLACE]].", "Tell [[VICTIM]] to listen."],
+  ],
+  normal: [
+    ["Tell [[VICTIM]] I have not forgotten.", "I will be waiting at [[PLACE]].", "The police can try to finish a file for once."],
+    ["The detectives love a clean report.", "They should put [[VICTIM]] on the first page.", "I left the next address for them at [[PLACE]]."],
+    ["The trail leads to [[PLACE]].", "The police will probably file this under bad luck.", "Make sure they remember the name [[VICTIM]]."],
+  ],
+  hard: [
+    ["Tell [[VICTIM]] that an empty page can still be a promise.", "The police love a straight line almost as much as they love missing the point.", "Think about [[PLACE]] when the last shops close and the streets grow quiet."],
+    ["I left you [[PLACE]] to think about while the city pretends to be asleep.", "The detectives will read this twice and still argue about which part matters.", "Keep the name [[VICTIM]] on a separate page from all the others."],
+  ],
+  real: {
+    dry: ["All I am giving you is [[PLACE]].", "The report will look very tidy when the police are done with it.", "Put [[VICTIM]] in the margin.", "The rest belongs to someone who can read."],
+    literary: ["Even the quiet places leave a little light behind.", "Think of [[PLACE]] with the evening folded over it.", "The detectives can keep their beautiful clean pages.", "[[VICTIM]] is written where the ink thins."],
+    coarse: ["The name you want is [[VICTIM]].", "Damn it, detectives, read the damn thing before you file it.", "You get [[PLACE]] and that is plenty.", "Go on, pretend you solved it already."],
+  },
 };
 const operators = { add: "+", subtract: "−", multiply: "×", divide: "÷" };
 const permutations = [[2, 0, 3, 1], [1, 3, 0, 2], [3, 1, 0, 2]];
 const locationTypes = {
-  restaurant: { label: "餐廳", query: "restaurants" },
-  cafe: { label: "咖啡廳", query: "cafes" },
-  store: { label: "商店", query: "stores" },
-  tourist_attraction: { label: "觀光景點", query: "tourist attractions" },
-  museum: { label: "博物館", query: "museums" },
+  restaurant: { label: "餐廳" },
+  cafe: { label: "咖啡廳" },
+  store: { label: "商店" },
+  tourist_attraction: { label: "觀光景點" },
+  museum: { label: "博物館" },
 };
 const addressSections = [
   { id: "city", label: "縣市" },
@@ -49,7 +86,7 @@ const modes = {
     encode: (token, stage) => [...token].map((character) => character.charCodeAt(0) + stage.offset).join(","),
   },
   morse: {
-    label: "摩斯密碼", caption: "每個大寫字母由一串點和線表示。可展開摩斯對照核對代碼。",
+    label: "摩斯密碼", caption: "每個大寫字母由一串點和線表示，依國際摩斯碼解讀。",
     sequence: morse, reference: "摩斯",
     encode: (token) => [...token].map((character) => {
       if (alphabet.includes(character)) return morse[alphabet.indexOf(character)];
@@ -79,6 +116,65 @@ function pick(list) {
   return list[Math.floor(Math.random() * list.length)];
 }
 
+function newKillerName(previous) {
+  return pick(killerNames.filter((name) => name !== previous));
+}
+
+function normalizeKillerName(value) {
+  return killerNames.includes(value) ? value : "";
+}
+
+function caseOptions(value = {}) {
+  const difficulty = Object.hasOwn(difficultyLevels, value.difficulty) ? value.difficulty : "baby";
+  const level = difficultyLevels[difficulty];
+  const text = difficulty === "custom" && Object.hasOwn(difficultyLevels, value.text) && value.text !== "custom" ? value.text : difficulty === "custom" ? "normal" : difficulty;
+  const count = Number(value.layers);
+  const layers = level.adjustable && Number.isInteger(count) && count >= 1 && count <= Object.keys(modes).length ? count : level.count;
+  return { difficulty, text, layers, ai: value.ai === true };
+}
+
+function letterContext(text, type, place, priorVictims = [], priorScenes = []) {
+  const unusedNames = firstNames.flatMap((first) => lastNames.map((last) => `${first} ${last}`)).filter((name) => !priorVictims.includes(name));
+  const victim = pick(unusedNames) ?? `${pick(firstNames)} ${pick(lastNames)}`;
+  const [category, ...locations] = fictionalSites[type] || pick(Object.values(fictionalSites));
+  const scene = pick(locations.filter((name) => !priorScenes.includes(name))) ?? pick(locations.filter((name) => name !== priorScenes[0]));
+  const location = text === "real" || text === "hard" ? pick([`a ${category}`, place.city]) : scene;
+  const alias = text === "real" ? pick(victim.split(" ")) : victim;
+  return { text, victim, alias, scene, location, voice: text === "real" ? pick(Object.keys(letterVoices)) : "dry" };
+}
+
+function normalizeLetter(letter) {
+  if (!letter || !Object.hasOwn(letterLimits, letter.text) || !Object.hasOwn(letterVoices, letter.voice)) return null;
+  const [min, max, sentences] = letterLimits[letter.text];
+  if (typeof letter.victim !== "string" || !/^[A-Za-z]{2,16} [A-Za-z]{2,16}$/.test(letter.victim) ||
+      typeof letter.scene !== "string" || !/^[A-Za-z ]{4,48}$/.test(letter.scene) ||
+      typeof letter.alias !== "string" || (letter.text === "real" ? !letter.victim.split(" ").includes(letter.alias) : letter.alias !== letter.victim) ||
+      typeof letter.location !== "string" || !/^[A-Za-z '-]{3,55}$/.test(letter.location) ||
+      !Array.isArray(letter.sentences) || letter.sentences.length < 3 || letter.sentences.length > sentences ||
+      !letter.sentences.every((line) => typeof line === "string" && /^[A-Za-z0-9,' -]+[.!?]$/.test(line) && /[A-Za-z]/.test(line))) return null;
+  const body = letter.sentences.join(" ");
+  if (body.length < min || body.length > max || !/\b(cops|police|detectives)\b/i.test(body) ||
+      !body.includes(letter.alias) || !body.includes(letter.location) || /killer morty/i.test(body) ||
+      (letter.text === "real" && body.includes(letter.victim)) ||
+      (letter.text === "easy" && (!/\b(cops|police|detectives)\b/i.test(letter.sentences[0]) || !letter.sentences[1].includes(letter.location) || !letter.sentences[2].includes(letter.alias)))) return null;
+  const { text, victim, alias, scene, location, voice } = letter;
+  return { text, victim, alias, scene, location, voice, sentences: [...letter.sentences], source: letter.source === "ai" ? "ai" : "written" };
+}
+
+function composeLetter(context, draft, source = "written") {
+  if (!Array.isArray(draft) || !draft.every((line) => typeof line === "string")) return null;
+  const joined = draft.join(" ");
+  if ((joined.match(/\[\[PLACE\]\]/g) || []).length !== 1 || (joined.match(/\[\[VICTIM\]\]/g) || []).length !== 1) return null;
+  const sentences = draft.map((line) => line.trim().replaceAll("[[PLACE]]", context.location).replaceAll("[[VICTIM]]", context.alias));
+  return normalizeLetter({ ...context, sentences, source });
+}
+
+function writtenLetter(context) {
+  const drafts = letterDrafts[context.text];
+  const draft = context.text === "real" ? drafts[context.voice] : pick(drafts);
+  return composeLetter(context, draft);
+}
+
 function normalizeName(name) {
   if (typeof name !== "string") return null;
   const value = name.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[’‘]/g, "'").replace(/[‐–—]/g, "-").trim().replace(/\s+/g, " ");
@@ -89,6 +185,11 @@ function normalizeName(name) {
 
 function validPlaceId(id) {
   return typeof id === "string" && /^[A-Za-z0-9_-]{1,384}$/.test(id);
+}
+
+function osmPlacePath(id) {
+  const match = typeof id === "string" && /^osm-(node|way|relation)-([1-9][0-9]{0,15})$/.exec(id);
+  return match ? `/${match[1]}/${match[2]}` : "";
 }
 
 function placeAnswer(place) {
@@ -102,9 +203,12 @@ function normalizeCase(value) {
   const briefing = value.briefing.trim();
   const name = normalizeName(place.name);
   if (!title || title.length > 24 || !briefing || briefing.length > 140 || !name) return null;
-  if (!validPlaceId(place.id) || !["catalog", "google"].includes(place.source)) return null;
+  if (!validPlaceId(place.id) || !["catalog", "google", "osm"].includes(place.source)) return null;
+  if (place.source === "osm" && !osmPlacePath(place.id)) return null;
   if (![place.city, place.district].every((part) => typeof part === "string" && part.length > 0 && part.length <= 60)) return null;
-  return { title, briefing, place: { ...place, name } };
+  const letter = value.letter ? normalizeLetter(value.letter) : null;
+  if (value.letter && !letter) return null;
+  return { title, briefing, place: { ...place, name }, ...(letter ? { letter } : {}) };
 }
 
 function newStage(method) {
@@ -116,9 +220,9 @@ function newStage(method) {
   return { method };
 }
 
-function newScheme(difficulty) {
+function newScheme(difficulty, count = difficultyLevels[difficulty].count) {
   const available = Object.keys(modes);
-  const stages = Array.from({ length: difficultyLevels[difficulty].count }, () => {
+  const stages = Array.from({ length: count }, () => {
     const [method] = available.splice(Math.floor(Math.random() * available.length), 1);
     return newStage(method);
   });
@@ -129,7 +233,7 @@ function schemeStages(scheme) {
   if (Array.isArray(scheme.stages)) return scheme.stages;
   // Saved cases from the earlier format keep their original order and values.
   const stages = [{ ...scheme, method: scheme.mode }];
-  if (scheme.difficulty !== "easy") stages.push({ method: "position", operator: scheme.operator, baseMode: scheme.mode });
+  if (scheme.difficulty === "normal" || scheme.difficulty === "hard") stages.push({ method: "position", operator: scheme.operator, baseMode: scheme.mode });
   if (scheme.difficulty === "hard") stages.push({ method: "shuffle", permutation: scheme.permutation });
   return stages;
 }
@@ -149,7 +253,9 @@ function validScheme(scheme) {
   if (!Object.hasOwn(difficultyLevels, scheme?.difficulty)) return false;
   if (!Array.isArray(scheme.stages) && !modes[scheme.mode]?.encode) return false;
   const stages = schemeStages(scheme);
-  return stages.length === difficultyLevels[scheme.difficulty].count &&
+  const level = difficultyLevels[scheme.difficulty];
+  const validCount = level.adjustable ? stages.length >= 1 && stages.length <= Object.keys(modes).length : stages.length === level.count;
+  return validCount &&
     (!scheme.stages || stages.every((stage) => stage?.baseMode === undefined)) && stages.every(validStage) &&
     new Set(stages.map((stage) => stage.method)).size === stages.length;
 }
@@ -205,11 +311,14 @@ function puzzleSections(place, fullAddress) {
   });
 }
 
-function buildBoard(place, scheme, fullAddress = false) {
+function buildBoard(place, scheme, fullAddress = false, letter = null, killerName = "") {
   let position = 0;
   const stages = schemeStages(scheme);
   const contextDependent = usesCellPositions(stages);
-  const words = puzzleSections(place, fullAddress).flatMap((section) => section.name.split(" ").map((word) => ({ word, section })));
+  const sections = letter ? letter.sentences.map((name, index) => ({ id: `sentence-${index + 1}`, label: `第 ${index + 1} 句`, name })) : puzzleSections(place, fullAddress);
+  if (killerName) sections.push({ id: "signature", label: "署名", name: killerName });
+  const words = sections.flatMap((section) => section.name.split(" ").map((word) => ({ word, section })));
+  const longKeys = new Map();
   return words.map(({ word, section }) => {
     const cells = [...word].map((character) => {
       if (!/[A-Za-z]/.test(character)) return { character };
@@ -233,9 +342,18 @@ function buildBoard(place, scheme, fullAddress = false) {
         }
       }
     }
-    for (const cell of letterCells) cell.key = contextDependent ? String(cell.position) : `code:${cell.code.token}`;
+    for (const cell of letterCells) {
+      const token = cell.code.token;
+      if (contextDependent) cell.key = String(cell.position);
+      else if (token.length <= 48) cell.key = `code:${token}`;
+      else {
+        if (!longKeys.has(token)) longKeys.set(token, `long:${longKeys.size}`);
+        cell.key = longKeys.get(token);
+      }
+    }
     return { word, section, cells };
   });
 }
 
-if (typeof module !== "undefined") module.exports = { normalizeCase, normalizeName, validPlaceId, placeAnswer, localCases, locationTypes, pick };
+if (typeof module !== "undefined") module.exports = { normalizeCase, normalizeName, validPlaceId, osmPlacePath, placeAnswer, localCases, locationTypes, pick,
+  difficultyLevels, letterLimits, letterVoices, caseOptions, letterContext, writtenLetter, composeLetter, buildBoard, newScheme, validScheme, newKillerName, normalizeKillerName };
